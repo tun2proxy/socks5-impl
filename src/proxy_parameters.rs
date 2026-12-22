@@ -77,7 +77,8 @@ impl TryFrom<&String> for ProxyParameters {
 impl TryFrom<&str> for ProxyParameters {
     type Error = Error;
     fn try_from(s: &str) -> Result<Self> {
-        if s == "none" {
+        let proxy_url = s.split_once('#').map_or(s, |(base, _fragment)| base);
+        if proxy_url == "none" {
             return Ok(ProxyParameters {
                 proxy_type: ProxyType::None,
                 addr: None,
@@ -86,30 +87,15 @@ impl TryFrom<&str> for ProxyParameters {
         }
 
         let e = format!("`{s}` is not a valid proxy URL");
-        let url = url::Url::parse(s).map_err(|_| Error::from(&e))?;
-        let e = format!("`{s}` does not contain a host");
-        let host = url.host_str().ok_or(Error::from(e))?;
-
-        let e = format!("`{s}` does not contain a port");
-        let port = url.port_or_known_default().ok_or(Error::from(&e))?;
-
-        let addr = (host, port).into();
-
-        let credentials = if url.username() == "" && url.password().is_none() {
-            None
-        } else {
-            use percent_encoding::percent_decode;
-            let username = percent_decode(url.username().as_bytes()).decode_utf8()?;
-            let password = percent_decode(url.password().unwrap_or("").as_bytes()).decode_utf8()?;
-            Some(UserKey::new(username, password))
-        };
-
-        let proxy_type = url.scheme().to_ascii_lowercase().as_str().try_into()?;
-
-        Ok(ProxyParameters {
-            proxy_type,
-            addr: Some(addr),
-            credentials,
+        let url = url::Url::parse(proxy_url).map_err(|_| Error::from(&e))?;
+        Self::try_from(url).map_err(|error| {
+            if format!("{error}").contains("does not contain a host") {
+                Error::from(format!("`{s}` does not contain a host"))
+            } else if format!("{error}").contains("does not contain a port") {
+                Error::from(format!("`{s}` does not contain a port"))
+            } else {
+                error
+            }
         })
     }
 }
@@ -186,9 +172,9 @@ impl TryFrom<&str> for ProxyType {
     fn try_from(value: &str) -> Result<Self> {
         match value.to_ascii_lowercase().as_str() {
             "none" => Ok(ProxyType::None),
-            "http" => Ok(ProxyType::Http),
-            "socks4" => Ok(ProxyType::Socks4),
-            "socks5" => Ok(ProxyType::Socks5),
+            "http" | "https" => Ok(ProxyType::Http),
+            "socks4" | "socks4a" | "socks4h" => Ok(ProxyType::Socks4),
+            "socks" | "socks5" | "socks5h" => Ok(ProxyType::Socks5),
             "mixed" => Ok(ProxyType::Mixed),
             scheme => Err(Error::from(&format!("`{scheme}` is an invalid proxy type"))),
         }
@@ -283,6 +269,23 @@ mod tests {
         assert_eq!(parameters.addr, Some(("proxy.example.com", 1080).into()));
         assert_eq!(parameters.credentials, Some(UserKey::new("user@name", "pa$$")));
         assert_eq!(parameters.to_string(), "socks5://user%40name:pa%24%24@proxy.example.com:1080");
+    }
+
+    #[test]
+    fn parse_proxy_scheme_aliases_and_ignore_fragment() {
+        let parameters = "socks5h://user:password@proxy.example.com:1080#remote%20DNS"
+            .parse::<ProxyParameters>()
+            .unwrap();
+        assert_eq!(parameters.proxy_type, ProxyType::Socks5);
+        assert_eq!(parameters.addr, Some(("proxy.example.com", 1080).into()));
+        assert_eq!(parameters.credentials, Some(UserKey::new("user", "password")));
+        assert_eq!(parameters.to_string(), "socks5://user:password@proxy.example.com:1080");
+
+        let parameters = "socks4a://proxy.example.com:1080".parse::<ProxyParameters>().unwrap();
+        assert_eq!(parameters.proxy_type, ProxyType::Socks4);
+
+        let parameters = "https://proxy.example.com:8443".parse::<ProxyParameters>().unwrap();
+        assert_eq!(parameters.proxy_type, ProxyType::Http);
     }
 
     #[test]
